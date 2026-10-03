@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import time
+import wave
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -234,37 +235,88 @@ class Clip:
     def __init__(self, path, volume):
         Clip._n += 1
         self.alias = f"listen{Clip._n}"
+        self.started = 0.0
         self.ok = mci(f'open "{path}" type mpegvideo alias {self.alias}') is not None
         if self.ok:
             mci(f"set {self.alias} time format milliseconds")
             mci(f"setaudio {self.alias} volume to {int(volume * 10)}")
 
-    def play(self):
+    def length(self):
+        try:
+            return int(mci(f"status {self.alias} length") or 0)
+        except ValueError:
+            return 0
+
+    def play(self, frac=0.0):
+        """Play from the start, or from a fraction of the way in."""
         self.started = time.monotonic()
-        mci(f"play {self.alias}")
+        if frac > 0:
+            mci(f"play {self.alias} from {int(self.length() * min(frac, .99))}")
+        else:
+            mci(f"play {self.alias}")
+
+    def seek(self, frac):
+        """Move while paused; playback picks up from here on resume."""
+        mci(f"seek {self.alias} to {int(self.length() * min(frac, .99))}")
 
     def done(self):
         """Finished playing (ignoring the instant right after starting, when MCI may not have begun yet)."""
-        return time.monotonic() - getattr(self, "started", 0) > .3 and self.mode() == "stopped"
+        return time.monotonic() - self.started > .3 and self.mode() == "stopped"
 
     def pause(self):
         mci(f"pause {self.alias}")
 
     def resume(self):
-        mci(f"resume {self.alias}")
+        self.started = time.monotonic()
+        mci(f"play {self.alias}")  # continues from the paused (or sought) position
 
     def mode(self):
         return mci(f"status {self.alias} mode") or "stopped"
 
     def position(self):
         try:
-            pos, length = int(mci(f"status {self.alias} position") or 0), int(mci(f"status {self.alias} length") or 0)
+            pos, length = int(mci(f"status {self.alias} position") or 0), self.length()
         except ValueError:
             return 0.0
         return pos / length if length else 0.0
 
     def close(self):
         mci(f"close {self.alias}")
+
+
+class KeepAwake:
+    """Inaudible silence on a loop while reading.
+
+    Bluetooth headphones (and power-saving sound cards) go to sleep when nothing plays and need up to a second
+    to wake up, swallowing whatever is played meanwhile: the first words. Starting this silence the moment a
+    read begins wakes them while the voice is being prepared, and keeps them awake through pauses."""
+    PREROLL = .6  # seconds the device must have been awake before speech starts
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "keepawake.wav")
+        with wave.open(self.path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(bytes(24000 * 2))  # one second of silence, looped
+        self.clip, self.since = None, 0.0
+
+    def start(self):
+        if self.clip is None:
+            self.clip = Clip(self.path, 100)
+            if self.clip.ok:
+                mci(f"play {self.clip.alias} repeat")
+                self.since = time.monotonic()
+            else:
+                self.clip = None
+
+    def ready(self):
+        return self.clip is None or time.monotonic() - self.since >= self.PREROLL
+
+    def stop(self):
+        if self.clip:
+            self.clip.close()
+            self.clip = None
 
 
 class Reader(QObject):
@@ -280,6 +332,11 @@ class Reader(QObject):
         os.makedirs(self.folder, exist_ok=True)
         self.state, self.parts, self.index, self.job = "idle", [], 0, None
         self.clip, self.next_clip, self.text = None, None, ""
+        self.starts, self.total = [], 1
+        self.pending = None  # (fraction into the sentence, stay paused) after a seek
+        self.awake = KeepAwake(self.folder)
+        self._cool = QTimer(self, singleShot=True, interval=4000)  # let the device rest a few seconds after reading
+        self._cool.timeout.connect(self.awake.stop)
         self._poll = QTimer(self, interval=60)
         self._poll.timeout.connect(self._tick)
 
@@ -290,7 +347,15 @@ class Reader(QObject):
         self.parts = chunks(text)
         if not self.parts:
             return False
+        # progress and seeking are measured in characters, so the slider maps evenly onto the text
+        self.starts, pos = [], 0
+        for part in self.parts:
+            self.starts.append(pos)
+            pos += len(part) + 1
+        self.total = max(1, pos)
         self.index = 0
+        self._cool.stop()
+        self.awake.start()
         self._start_job(0)
         return True
 
@@ -321,9 +386,30 @@ class Reader(QObject):
             target = self.index  # back = start of this sentence, unless we just started it
         else:
             target = max(0, min(len(self.parts) - 1, self.index + delta))
+        self._go(target, 0.0, paused=False)
+
+    def seek(self, frac):
+        """Jump to a point in the text (0..1), e.g. from clicking the player's progress bar."""
+        if not self.parts or self.state == "idle":
+            return
+        target = max(0.0, min(.999, frac)) * self.total
+        i = max(0, min(len(self.parts) - 1, sum(1 for st in self.starts if st <= target) - 1))
+        within = (target - self.starts[i]) / max(1, len(self.parts[i]))
+        paused = self.state == "paused"
+        if i == self.index and self.clip:
+            if paused:
+                self.clip.seek(within)
+            else:
+                self.clip.play(within)
+            self.changed.emit()
+        else:
+            self._go(i, within, paused)
+
+    def _go(self, i, within, paused):
         self._close_clips()
-        self.index = target
-        self.job.move(target)
+        self.index = i
+        self.job.move(i)
+        self.pending = (within, paused)
         self.state = "preparing"
         self._tick()
         self.changed.emit()
@@ -333,6 +419,7 @@ class Reader(QObject):
         self.s["speed"] = speed
         if self.state in ("playing", "paused", "preparing") and self.parts:
             self._close_clips()
+            self.pending = None
             self._start_job(self.index)
 
     def stop(self, quiet=False):
@@ -341,15 +428,21 @@ class Reader(QObject):
             self.job = None
         self._close_clips()
         self._poll.stop()
+        self._cool.start()
         was = self.state
-        self.state, self.parts = "idle", []
+        self.state, self.parts, self.pending = "idle", [], None
         for f in os.listdir(self.folder):
-            try:
-                os.remove(os.path.join(self.folder, f))
-            except OSError:
-                pass
+            if f != "keepawake.wav":
+                try:
+                    os.remove(os.path.join(self.folder, f))
+                except OSError:
+                    pass
         if not quiet and was != "idle":
             self.changed.emit()
+
+    def shutdown(self):
+        self.stop(quiet=True)
+        self.awake.stop()
 
     # -- internals -----------------------------------------------------
     def _close_clips(self):
@@ -369,6 +462,8 @@ class Reader(QObject):
         if not self.job:
             return
         if self.state == "preparing":
+            if not self.awake.ready():
+                return  # give the headphones a moment to wake up so the first words aren't lost
             clip = self._open(self.index)
             if clip is None:
                 return
@@ -376,8 +471,14 @@ class Reader(QObject):
                 self._advance()
                 return
             self.clip = clip
-            self.clip.play()
-            self.state = "playing"
+            within, paused = self.pending or (0.0, False)
+            self.pending = None
+            if paused:
+                self.clip.seek(within)
+                self.state = "paused"
+            else:
+                self.clip.play(within)
+                self.state = "playing"
             self.job.move(self.index)
             self.changed.emit()
         elif self.state == "playing":
@@ -416,7 +517,9 @@ class Reader(QObject):
         if not self.parts:
             return 0.0
         within = self.clip.position() if self.clip and self.state in ("playing", "paused") else 0.0
-        return (self.index + within) / len(self.parts)
+        if self.pending and self.state == "preparing":
+            within = self.pending[0]
+        return min(1.0, (self.starts[self.index] + within * len(self.parts[self.index])) / self.total)
 
     @property
     def offline_now(self):

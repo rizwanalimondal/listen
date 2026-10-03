@@ -5,7 +5,7 @@ It never takes keyboard focus, so you can keep working while it reads.
 import math
 import time
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPen
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QWidget
 
@@ -42,6 +42,8 @@ class Player(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.ctl, self.reader = ctl, ctl.reader
         self.status, self.busy, self.drag = "", False, None
+        self.hover_bar, self.scrub = False, None  # the progress bar doubles as a seek slider
+        self.setMouseTracking(True)
         self.setFixedSize(W + 2 * SHADOW, H + 2 * SHADOW)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(SHADOW + 64, SHADOW + 10, SHADOW + 10, SHADOW + 12)
@@ -139,20 +141,55 @@ class Player(QWidget):
             self.copy.set_glyph(G.CHECK)
             QTimer.singleShot(1200, lambda: self.copy.set_glyph(G.COPY))
 
-    # -- dragging --------------------------------------------------------
+    # -- seeking and dragging --------------------------------------------
+    def _bar(self):
+        card = QRectF(self.rect()).adjusted(SHADOW, SHADOW, -SHADOW, -SHADOW)
+        return QRectF(card.x() + 18, card.bottom() - 8, card.width() - 36, 3)
+
+    def _on_bar(self, pos):
+        return bool(self.reader.parts) and self._bar().adjusted(-6, -9, 6, 7).contains(pos)
+
+    def _frac(self, pos):
+        bar = self._bar()
+        return max(0.0, min(1.0, (pos.x() - bar.x()) / bar.width()))
+
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
+        if e.button() != Qt.LeftButton:
+            return
+        if self._on_bar(e.position()):
+            self.scrub = self._frac(e.position())  # follow the pointer; jump on release
+            self.update()
+        else:
             self.drag = e.globalPosition().toPoint() - self.pos()
 
     def mouseMoveEvent(self, e):
-        if self.drag is not None and e.buttons() & Qt.LeftButton:
+        if self.scrub is not None:
+            self.scrub = self._frac(e.position())
+            self.update()
+        elif self.drag is not None and e.buttons() & Qt.LeftButton:
             self.move(e.globalPosition().toPoint() - self.drag)
+        else:
+            hover = self._on_bar(e.position())
+            if hover != self.hover_bar:
+                self.hover_bar = hover
+                self.setCursor(Qt.PointingHandCursor if hover else Qt.ArrowCursor)
+                self.update()
 
     def mouseReleaseEvent(self, e):
-        if self.drag is not None:
+        if self.scrub is not None:
+            frac, self.scrub = self.scrub, None
+            self.reader.seek(frac)
+            self.update()
+        elif self.drag is not None:
             self.drag = None
             self.ctl.s["player_pos"] = [self.x(), self.y()]
             self.ctl.s.save()
+
+    def leaveEvent(self, _e):
+        if self.hover_bar:
+            self.hover_bar = False
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
 
     # -- painting --------------------------------------------------------
     def paintEvent(self, _e):
@@ -208,9 +245,19 @@ class Player(QWidget):
         p.setPen(P.c("text"))
         p.drawText(QRectF(x0, card.y() + 30, width, 22), Qt.AlignVCenter | Qt.AlignLeft,
                    QFontMetrics(bf).elidedText(body, Qt.ElideRight, int(width)))
-        if r.parts:  # progress through the whole text
-            bar = QRectF(card.x() + 18, card.bottom() - 6, card.width() - 36, 2.5)
-            p.setBrush(P.overlay(.08))
-            p.drawRoundedRect(bar, 1.25, 1.25)
+        if r.parts:  # progress through the whole text; hover or drag to seek
+            bar = self._bar()
+            active = self.hover_bar or self.scrub is not None
+            if active:
+                bar = bar.adjusted(0, -1, 0, 1)
+            frac = self.scrub if self.scrub is not None else r.progress()
+            radius = bar.height() / 2
+            p.setPen(Qt.NoPen)
+            p.setBrush(P.overlay(.14 if active else .08))
+            p.drawRoundedRect(bar, radius, radius)
             p.setBrush(P.c("accent"))
-            p.drawRoundedRect(QRectF(bar.x(), bar.y(), bar.width() * r.progress(), bar.height()), 1.25, 1.25)
+            p.drawRoundedRect(QRectF(bar.x(), bar.y(), max(bar.height(), bar.width() * frac), bar.height()), radius, radius)
+            if active:
+                knob = QPointF(bar.x() + bar.width() * frac, bar.center().y())
+                p.setBrush(P.c("text"))
+                p.drawEllipse(knob, 6, 6)

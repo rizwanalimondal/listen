@@ -24,6 +24,8 @@ There's also **Read the clipboard** in the tray menu.
 ## While it reads
 
 - **A small player** floats above the taskbar. It shows the sentence being read and has back/forward a sentence, pause, speed (0.75× to 2×), copy text and stop.
+- **The progress bar is a slider:** click or drag it to jump anywhere in the text.
+- **No clipped first words:** Bluetooth headphones are woken with inaudible silence while the voice gets ready, so the start is never cut off.
 - **It never takes focus.** Keep typing in your app while it reads. Drag the player anywhere; it remembers the spot.
 - **Alt+Shift+P** pauses and resumes from any app.
 

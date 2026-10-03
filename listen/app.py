@@ -250,7 +250,7 @@ class Controller(QObject):
 
     def quit(self):
         self.watcher.stop()
-        self.reader.stop(quiet=True)
+        self.reader.shutdown()
         hwnd = int(self.host.winId())
         for i in HOTKEYS:
             win32.unregister_hotkey(hwnd, i)
